@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Complete scraper that gets ALL participants from all pages 1-11
+Complete scraper that dynamically detects and gets ALL participants from all pages
 """
 
 import requests
@@ -10,6 +10,7 @@ import time
 import json
 from urllib.parse import urljoin
 import os
+import argparse
 
 
 class CompleteParticipantScraper:
@@ -59,60 +60,124 @@ class CompleteParticipantScraper:
         
         for row in rows:
             cells = row.find_all(['td', 'th'])
-            if len(cells) >= 5:
-                try:
-                    bib_number = cells[0].get_text(strip=True)
-                    name_cell = cells[1]
-                    name = name_cell.get_text(strip=True)
-                    club = cells[2].get_text(strip=True)
-                    start_time = cells[3].get_text(strip=True)
-                    distance = cells[4].get_text(strip=True)
+            # Skip rows with less than 4 cells or where the first cell isn't a digit (bib number)
+            if len(cells) < 4 or not cells[0].get_text(strip=True).isdigit():
+                continue
+                
+            try:
+                bib_number = cells[0].get_text(strip=True)
+                name_cell = cells[1]
+                name = name_cell.get_text(strip=True)
+                club = cells[2].get_text(strip=True) if len(cells) > 2 else None
+                distance = cells[3].get_text(strip=True) if len(cells) > 3 else None
+                
+                # Extract participant link
+                participant_link = None
+                link_element = name_cell.find('a')
+                if link_element and link_element.get('href'):
+                    participant_link = urljoin(self.base_url, link_element.get('href'))
+                
+                # Skip invalid data
+                if bib_number.isdigit() and name and name != 'Participant':
+                    participant_data = {
+                        'bib_number': int(bib_number),
+                        'name': name,
+                        'club': club if club else None,
+                        'start_time': None,  # Not available in this format
+                        'distance': distance,
+                        'results_url': participant_link,
+                        'detailed_info': {}
+                    }
+                    participants.append(participant_data)
                     
-                    # Extract participant link
-                    participant_link = None
-                    link_element = name_cell.find('a')
-                    if link_element and link_element.get('href'):
-                        participant_link = urljoin(self.base_url, link_element.get('href'))
-                    
-                    # Skip header rows or invalid data
-                    if bib_number.isdigit() and name and name != 'Participant':
-                        participant_data = {
-                            'bib_number': int(bib_number),
-                            'name': name,
-                            'club': club if club else None,
-                            'start_time': start_time if start_time != '-' else None,
-                            'distance': distance,
-                            'results_url': participant_link,
-                            'detailed_info': {}
-                        }
-                        participants.append(participant_data)
-                        
-                except (ValueError, IndexError) as e:
-                    continue
+            except (ValueError, IndexError) as e:
+                continue
                     
         return participants
     
     def get_all_participants(self, base_event_url):
-        """Get participants from ALL pages 1-11"""
+        """Get participants from ALL pages using dynamic detection"""
         print(f"Starting to scrape participants from: {base_event_url}")
         
-        all_participants = []
+        # Get first page and detect pagination
+        participants = self.parse_participants_page(base_event_url)
+        all_participants = participants.copy()
         
-        # Manually check pages 1 through 11 (we know from investigation that they exist)
-        for page_num in range(1, 12):  # Pages 1-11
-            if page_num == 1:
-                page_url = base_event_url  # First page doesn't need &page=1
-            else:
-                page_url = f"{base_event_url}&page={page_num}"
+        if not participants:
+            print("No participants found on first page")
+            return []
             
-            print(f"Scraping page {page_num}...")
-            participants = self.parse_participants_page(page_url)
+        print(f"Found {len(participants)} participants on page 1")
+        
+        # Detect pagination dynamically
+        response = self.get_page(base_event_url)
+        if response:
+            soup = BeautifulSoup(response.content, 'html.parser')
             
-            if participants:
-                all_participants.extend(participants)
-                print(f"Found {len(participants)} participants on page {page_num}")
+            # Look for pagination links to get the range
+            pagination_links = soup.find_all('a', href=True)
+            page_numbers = set()
+            max_page = 1
+            
+            for link in pagination_links:
+                href = link.get('href', '')
+                text = link.get_text(strip=True)
+                if 'page=' in href and text.isdigit():
+                    try:
+                        page_num = int(text)
+                        page_numbers.add(page_num)
+                        max_page = max(max_page, page_num)
+                    except:
+                        continue
+            
+            # If we see "..." in pagination, assume sequential pages exist up to max
+            # Try different selectors for pagination
+            pagination_text = soup.find('div', class_='pagination') or soup.find('nav') or soup.find(class_='pagination')
+            
+            # Also search for any element containing "..."
+            ellipsis_found = False
+            if pagination_text and '...' in pagination_text.get_text():
+                ellipsis_found = True
             else:
-                print(f"No participants found on page {page_num}")
+                # Search more broadly for "..." in the page
+                for element in soup.find_all(text=True):
+                    if '...' in element.strip():
+                        parent = element.parent
+                        if parent and any(cls in str(parent.get('class', [])).lower() for cls in ['pagination', 'pag', 'nav']):
+                            ellipsis_found = True
+                            break
+            
+            if ellipsis_found:
+                print(f"Found pagination with '...', assuming pages 1 to {max_page} exist")
+                for i in range(2, max_page + 1):  # Start from 2 since we have page 1
+                    page_numbers.add(i)
+            else:
+                print(f"No '...' found in pagination. Max page detected: {max_page}")
+                print(f"Pagination text: {pagination_text.get_text() if pagination_text else 'None'}")
+                # Even without "...", if max_page > 3, likely there are hidden pages
+                if max_page > 5:  # Conservative threshold
+                    print(f"Max page ({max_page}) suggests hidden pages. Adding all pages 1-{max_page}")
+                    for i in range(2, max_page + 1):
+                        page_numbers.add(i)
+            
+            # Remove page 1 since we already have it
+            page_numbers.discard(1)
+            
+            if page_numbers:
+                print(f"Found additional pages: {sorted(page_numbers)}")
+                
+                for page_num in sorted(page_numbers):
+                    page_url = f"{base_event_url}&page={page_num}"
+                    print(f"Scraping page {page_num}...")
+                    
+                    page_participants = self.parse_participants_page(page_url)
+                    if page_participants:
+                        all_participants.extend(page_participants)
+                        print(f"Found {len(page_participants)} participants on page {page_num}")
+                    else:
+                        print(f"No participants found on page {page_num}")
+            else:
+                print("No additional pages found - single page event")
         
         print(f"Total participants found: {len(all_participants)}")
         return all_participants
@@ -282,8 +347,12 @@ class CompleteParticipantScraper:
 
 
 def main():
-    # just long add round=19928
-    event_url = "https://resultsbase.net/event/7296/participants?"
+    parser = argparse.ArgumentParser(description="Scrape participants from resultsbase.net")
+    parser.add_argument("event_id", help="The event ID")
+    parser.add_argument("event_name", help="The event name")
+    args = parser.parse_args()
+    
+    event_url = f"https://resultsbase.net/event/{args.event_id}/participants?"
     
     scraper = CompleteParticipantScraper()
     
@@ -298,15 +367,15 @@ def main():
     if choice == "1":
         # Just get the participant list
         scraper.participants_data = scraper.get_all_participants(event_url)
-        scraper.save_final_data("all_participants_list_only")
+        scraper.save_final_data(f"{args.event_name}_list_only")
     elif choice == "2":
         # Sample run
         scraper.scrape_complete_data(event_url, sample_only=True)
-        scraper.save_final_data("sample_participants_with_details")
+        scraper.save_final_data(f"{args.event_name}_sample")
     elif choice == "3":
         # Full run
         scraper.scrape_complete_data(event_url, sample_only=False)
-        scraper.save_final_data("all_participants_complete")
+        scraper.save_final_data(f"{args.event_name}_complete")
     else:
         print("Invalid choice!")
 

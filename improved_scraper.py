@@ -318,7 +318,8 @@ class ImprovedParticipantScraper:
 
 
 def main():
-    event_url = "https://resultsbase.net/event/7296/participants?round=19928"
+    #round=19928 - just long
+    event_url = "https://resultsbase.net/event/7296/participants?"
     
     scraper = ImprovedParticipantScraper()
     
